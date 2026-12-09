@@ -1,3 +1,6 @@
+# Worker name. It is the original project's name so that existing deployments keep
+# their Dashboard variables and custom domain: a new name deploys a separate Worker.
+# Pick your own name for a new deployment.
 name = "cloudflare-cors-anywhere"
 main = "index.js"
 compatibility_date = "2026-07-01"

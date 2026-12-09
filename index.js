@@ -1,11 +1,12 @@
 /*
-CORS Anywhere as a Cloudflare Worker!
-(c) 2019 by Zibri (www.zibri.org)
-email: zibri AT zibri DOT org
-https://github.com/Zibri/cloudflare-cors-anywhere
+CORS Ferry: a CORS proxy for Cloudflare Workers.
+https://github.com/rozx/cors-ferry
+(c) rozx
 
-(c) by rozx
-https://github.com/rozx/cloudflare-cors-anywhere
+Based on cloudflare-cors-anywhere
+(c) 2019 by Zibri (www.zibri.org)
+https://github.com/Zibri/cloudflare-cors-anywhere
+MIT license, see LICENSE_MIT.
 
 This Cloudflare Worker script acts as a CORS proxy that allows
 cross-origin resource sharing for specified origins and URLs.
@@ -142,8 +143,8 @@ export default {
         errorHeaders.set("Content-Type", "text/html");
 
         return new Response(
-            "Create your own CORS proxy<br>\n" +
-                "<a href='https://github.com/rozx/cloudflare-cors-anywhere'>https://github.com/rozx/cloudflare-cors-anywhere</a><br>\n",
+            "Create your own CORS proxy with CORS Ferry<br>\n" +
+                "<a href='https://github.com/rozx/cors-ferry'>https://github.com/rozx/cors-ferry</a><br>\n",
             {
                 status: 403,
                 statusText: "Forbidden",

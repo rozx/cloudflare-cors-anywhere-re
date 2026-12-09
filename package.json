@@ -1,7 +1,7 @@
 {
-    "name": "cloudflare-cors-anywhere",
+    "name": "cors-ferry",
     "version": "1.3.18",
-    "description": "A CORS proxy running as a Cloudflare Worker",
+    "description": "A CORS proxy for Cloudflare Workers with backup-server failover, custom headers and cookies, edge caching, and built-in JSON conversion and CSS extraction",
     "main": "index.js",
     "scripts": {
         "test": "node --test",
@@ -13,21 +13,24 @@
     },
     "keywords": [
         "cors",
+        "cors-proxy",
+        "cors-anywhere",
         "proxy",
         "cloudflare",
         "worker",
-        "cloudflare-workers"
+        "cloudflare-workers",
+        "failover"
     ],
     "author": "rozx",
     "license": "MIT",
     "repository": {
         "type": "git",
-        "url": "git@github.com:rozx/cloudflare-cors-anywhere-re.git"
+        "url": "git@github.com:rozx/cors-ferry.git"
     },
     "bugs": {
-        "url": "https://github.com/rozx/cloudflare-cors-anywhere-re/issues"
+        "url": "https://github.com/rozx/cors-ferry/issues"
     },
-    "homepage": "https://github.com/rozx/cloudflare-cors-anywhere-re#readme",
+    "homepage": "https://github.com/rozx/cors-ferry#readme",
     "devDependencies": {
         "prettier": "^3.9.9",
         "wrangler": "^4.141.0"

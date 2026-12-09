@@ -207,7 +207,8 @@ test("info page shows the release version when Cloudflare deployment metadata is
 
     assert.equal(response.status, 200);
     const text = await response.text();
-    assert.match(text, /CLOUDFLARE-CORS-ANYWHERE/);
+    assert.match(text, /^CORS FERRY$/m);
+    assert.match(text, /https:\/\/github\.com\/rozx\/cors-ferry/);
     assert.match(text, /^Version: 1\.3\.8$/m);
     assert.doesNotMatch(text, /6379f73b|Version ID:|Version Tag:/);
     assert.equal(calls.length, 0);
