@@ -93,6 +93,12 @@ const BACKUP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const BACKUP_HEADER_MODES = ["forward", "x-cors-headers", "none"];
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
+function normalizeCredentials(value) {
+    if (value === undefined) return false;
+    if (value === true || value === false || value === "never") return value;
+    throw new Error('credentials must be true, false or "never"');
+}
+
 function optionalBoolean(value, fallback, field) {
     if (value === undefined) return fallback;
     if (typeof value !== "boolean") throw new Error(`${field} must be true or false`);
@@ -102,7 +108,7 @@ function optionalBoolean(value, fallback, field) {
 /**
  * What a backup server can carry, from the optional fields of a BACKUP_CORS_SERVERS entry.
  * A plain string or {url, headers} entry gets the defaults: GET/HEAD only, no body,
- * no credentials unless the caller passes allowSensitive=true, and no options.
+ * no credential headers unless the caller passes allowSensitive=true, and no options.
  */
 function normalizeBackupCapabilities(entry, index) {
     const adapter = entry.adapter === undefined ? "template" : entry.adapter;
@@ -166,7 +172,7 @@ function normalizeBackupCapabilities(entry, index) {
         headerMode,
         auth,
         cookies: optionalBoolean(entry.cookies, true, "cookies"),
-        credentials: optionalBoolean(entry.credentials, false, "credentials"),
+        credentials: normalizeCredentials(entry.credentials),
         followRedirects: optionalBoolean(entry.followRedirects, false, "followRedirects"),
         options
     };

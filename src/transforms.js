@@ -10,6 +10,8 @@ export const TRANSFORM_OPTIONS = ["format", "extract"];
 export const MAX_TRANSFORM_BYTES = 2 * 1024 * 1024;
 const MAX_MATCHES = 500;
 const MAX_MATCH_TEXT = 10_000;
+// Bounds the open-element stack: closing-tag lookups and nodeToValue recursion stay cheap.
+const MAX_XML_DEPTH = 256;
 const JSON_TYPE = "application/json; charset=utf-8";
 const IMPLIED_END_TAGS = new Set([
     "li",
@@ -265,7 +267,9 @@ function parseTag(tag, stack) {
             node.attrs[localName(key)] = decodeEntities(dq ?? sq ?? bare ?? "");
     }
     stack[stack.length - 1].children.push(node);
-    if (!selfClosing) stack.push(node);
+    if (selfClosing) return;
+    if (stack.length > MAX_XML_DEPTH) throw new ProxyLimitError("XML is nested too deeply", 422);
+    stack.push(node);
 }
 
 function localName(name) {
@@ -370,7 +374,10 @@ export async function extractElements(response, selector) {
                 matches.push(match);
                 // The runtime never reports an implied end tag (<li>One<li>Two), so a new
                 // element of a tag whose end tag may be omitted closes open matches of the
-                // same tag. A nested list item therefore ends its parent item's text.
+                // same tag. A nested list item therefore ends its parent item's text. Only a
+                // later element that also matches the selector closes a match: with
+                // extract=p.x, <p class="x">a<p>b keeps collecting "b". Seeing every
+                // element would need a "*" handler, which costs more CPU than it is worth.
                 if (IMPLIED_END_TAGS.has(element.tagName))
                     for (let i = open.length - 1; i >= 0; i--)
                         if (open[i].tag === element.tagName) open.splice(i, 1);

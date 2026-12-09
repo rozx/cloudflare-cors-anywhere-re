@@ -5,7 +5,11 @@ import {
     setPreferredBackupServer
 } from "./backup-cache.js";
 import { getBackupAdapter } from "./backup-adapters/index.js";
-import { buildBackupAttemptTargets, getSensitiveHeadersForBackup } from "./backup-targets.js";
+import {
+    buildBackupAttemptTargets,
+    getCredentialHeaders,
+    getSensitiveHeadersForBackup
+} from "./backup-targets.js";
 import { buildUpstreamHeaders } from "./browser-headers.js";
 import { applyCorsHeaders } from "./cors.js";
 import { sanitizeLogValue, sanitizeUrlForLog } from "./log-redaction.js";
@@ -97,13 +101,14 @@ export async function proxyRequest({
         const isRead = ["GET", "HEAD"].includes(request.method);
         const sensitiveHeaders = getSensitiveHeadersForBackup(request, customHeaders);
         const allowSensitive = originUrl.searchParams.get("allowSensitive") === "true";
+        const credentialHeaders = getCredentialHeaders(headers);
         const backupServers = config.backupCorsServers.filter(
             server =>
                 isAllowedTarget(server.origin, originUrl, { ...config, allowedTargetHosts: [] }) &&
                 getBackupAdapter(server.adapter).supports(server, {
                     method: request.method,
                     hasBody: body !== null,
-                    sensitiveHeaders,
+                    credentialHeaders,
                     allowSensitive,
                     headers,
                     routedOptions
@@ -154,7 +159,8 @@ export async function proxyRequest({
         // Reads may move on after any failure and repeat the last target. A write may only
         // move on when it surely did not run: a network error or a 403 block on the first
         // response. A 502 or 503 can follow a write the target already processed, and a
-        // redirect means the target answered it, so both are final.
+        // redirect or any answer at all (even one the adapter then fails to read) means
+        // the request was received, so those are final.
         const canRetry = (attemptIndex, attempt, status) =>
             budget.remaining > 0 &&
             (isRead
@@ -162,7 +168,7 @@ export async function proxyRequest({
                   (status !== 403 && attemptIndex < config.maxRetryAttempts)
                 : attemptIndex + 1 < targets.length &&
                   !attempt.redirected &&
-                  (status === undefined || status === 403));
+                  (status === undefined ? !attempt.answered : status === 403));
 
         for (let attemptIndex = 0; ; attemptIndex++) {
             const target = targets[Math.min(attemptIndex, targets.length - 1)];
@@ -183,7 +189,7 @@ export async function proxyRequest({
                 options: Object.fromEntries(routedOptions.map(name => [name, options[name]])),
                 signal: budget.signal
             };
-            const attempt = { redirected: false };
+            const attempt = { redirected: false, answered: false };
             let response;
             try {
                 response = await fetchWithPolicy(
@@ -205,9 +211,11 @@ export async function proxyRequest({
                         // A backup's headers may hold its credentials: never follow its
                         // redirects unless its entry allows it.
                         isBackup: isBackup && !target.server.followRedirects,
+                        followsBackup: isBackup && target.server.followRedirects,
                         attempt
                     }
                 );
+                attempt.answered = true;
                 if (isBackup) response = await adapter.readResponse(response);
             } catch (error) {
                 // Policy/time/budget failures are terminal, not a reason to route around protection.

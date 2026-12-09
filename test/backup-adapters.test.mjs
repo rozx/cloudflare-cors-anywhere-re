@@ -626,3 +626,105 @@ test("extract ends a match at an implied end tag", async () => {
         delete globalThis.HTMLRewriter;
     }
 });
+
+test("deeply nested XML is refused quickly with 422", async () => {
+    const started = Date.now();
+    assert.throws(
+        () => convertToJson("<a>".repeat(100_000) + "</b>".repeat(100_000), "application/xml"),
+        error => error.status === 422
+    );
+    assert.ok(Date.now() - started < 500, "depth cap did not bound the parser");
+    const { response } = await runWorker(
+        new Request(proxyUrl("https://deep.example/feed.xml", "&format=json")),
+        {},
+        () => new Response("<a>".repeat(300), { headers: { "Content-Type": "application/xml" } })
+    );
+    assert.equal(response.status, 422);
+});
+
+test("a write is not sent again once a backup answered, even if its adapter then fails", async () => {
+    const { BACKUP_ADAPTERS } = await import("../src/backup-adapters/index.js");
+    BACKUP_ADAPTERS.failing = {
+        ...BACKUP_ADAPTERS.template,
+        readResponse() {
+            throw new Error("cannot unwrap");
+        }
+    };
+    try {
+        const { response, calls } = await runWorker(
+            new Request(proxyUrl("https://answered-write.example/"), { method: "POST", body: "x" }),
+            servers(
+                { ...BACKUP, url: "https://failing.example/?url={url}", adapter: "failing" },
+                { ...BACKUP, url: "https://second.example/?url={url}" }
+            ),
+            (request, n) =>
+                n === 1 ? new Response("blocked", { status: 403 }) : new Response("ok")
+        );
+        assert.equal(response.status, 502);
+        assert.equal(calls.filter(call => call.method === "POST").length, 2);
+        assert.ok(!calls.some(call => new URL(call.url).hostname === "second.example"));
+    } finally {
+        delete BACKUP_ADAPTERS.failing;
+    }
+});
+
+test('credentials: false keeps any possible secret header away; "never" ignores allowSensitive', async () => {
+    const plain = { ...BACKUP, credentials: false };
+    const secret = { headers: { "x-goog-api-key": "k" } };
+    const blocked = await runWorker(
+        new Request(proxyUrl("https://secret-header.example/"), secret),
+        servers(plain),
+        directBlocked
+    );
+    assert.equal(blocked.calls.length, 1);
+
+    const allowed = await runWorker(
+        new Request(proxyUrl("https://secret-header2.example/", "&allowSensitive=true"), secret),
+        servers(plain),
+        directBlocked
+    );
+    assert.equal(allowed.calls.length, 2);
+
+    const never = await runWorker(
+        new Request(proxyUrl("https://secret-header3.example/", "&allowSensitive=true"), secret),
+        servers({ ...BACKUP, credentials: "never" }),
+        directBlocked
+    );
+    assert.equal(never.calls.length, 1);
+
+    // Content negotiation and Content-Type are not credentials.
+    const harmless = await runWorker(
+        new Request(proxyUrl("https://harmless.example/"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "If-None-Match": '"e"' },
+            body: "{}"
+        }),
+        servers(plain),
+        directBlocked
+    );
+    assert.equal(harmless.calls.length, 2);
+});
+
+test("followRedirects stays allowed within the backup origin under ALLOWED_TARGET_HOSTS", async () => {
+    const { response, calls } = await runWorker(
+        new Request(proxyUrl("https://allowed-host.example/page")),
+        {
+            ALLOWED_TARGET_HOSTS: JSON.stringify(["allowed-host.example"]),
+            ...servers({
+                url: "https://moving-backup.example/v1/?url={url}",
+                followRedirects: true
+            })
+        },
+        (request, n) => {
+            if (n === 1) return new Response("blocked", { status: 403 });
+            if (n === 2)
+                return new Response(null, {
+                    status: 302,
+                    headers: { Location: "/v2/?url=x" }
+                });
+            return new Response("moved-ok");
+        }
+    );
+    assert.equal(response.status, 200);
+    assert.equal(calls[2].url, "https://moving-backup.example/v2/?url=x");
+});

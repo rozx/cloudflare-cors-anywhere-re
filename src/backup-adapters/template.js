@@ -6,13 +6,19 @@ const HOP_HEADERS = new Set(["content-length", "x-cors-proxy-hop"]);
 
 /**
  * Whether this server can carry the request.
- * `request` holds: method, hasBody, sensitiveHeaders, allowSensitive, headers (upstream),
+ * `request` holds: method, hasBody, credentialHeaders, allowSensitive, headers (upstream),
  * and routedOptions (option names the proxy cannot handle itself).
  */
 function supports(server, request) {
     if (!server.methods.includes(request.method)) return false;
     if (request.hasBody && !server.body) return false;
-    if (request.sensitiveHeaders.length && !server.credentials && !request.allowSensitive)
+    // credentials: true trusts the server; false needs the caller's allowSensitive=true;
+    // "never" refuses whatever the caller asks.
+    if (
+        request.credentialHeaders.length &&
+        server.credentials !== true &&
+        !(server.credentials === false && request.allowSensitive)
+    )
         return false;
     if (request.headers.has("cookie") && !server.cookies) return false;
     // The backup's own auth header would overwrite a target header of the same name.

@@ -35,12 +35,13 @@ export function renderInfoPage({ request, env, originUrl }) {
         } h (default ${RESPONSE_CACHE_TTL_SECONDS / 60} minutes)`,
         "format=json                Convert a CSV, XML, RSS or Atom response to JSON",
         "extract={css selector}     Return the matching HTML elements as JSON",
+        "URL-encode option values in the query: a raw # or + changes a selector.",
         `format and extract apply to successful responses of at most ${
             MAX_TRANSFORM_BYTES / (1024 * 1024)
         } MiB.`,
         "",
         "Example:",
-        `${originUrl.origin}/?url=https%3A%2F%2Fexample.com%2F&extract=h1`,
+        `${originUrl.origin}/?url=https%3A%2F%2Fexample.com%2F&extract=${encodeURIComponent("#main h1")}`,
         "",
         "Limits:",
         `Upload: ${MAX_REQUEST_BYTES / (1024 * 1024)} MiB`,

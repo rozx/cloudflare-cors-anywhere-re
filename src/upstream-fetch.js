@@ -7,9 +7,12 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // answered it, so a write must not be sent anywhere again.
 export async function fetchWithPolicy(
     initialRequest,
-    { budget, config, originUrl, isBackup, attempt = {} }
+    { budget, config, originUrl, isBackup, followsBackup = false, attempt = {} }
 ) {
     let request = initialRequest;
+    // A backup that may redirect (followRedirects) can move within its own origin, which
+    // ALLOWED_TARGET_HOSTS does not list. Anywhere else is checked like any target.
+    const backupOrigin = followsBackup ? new URL(initialRequest.url).origin : null;
     for (;;) {
         budget.takeFetch();
         const response = await fetch(request);
@@ -27,7 +30,7 @@ export async function fetchWithPolicy(
         } catch {
             throw new ProxyLimitError("Invalid upstream redirect");
         }
-        if (!isAllowedTarget(target.href, originUrl, config))
+        if (target.origin !== backupOrigin && !isAllowedTarget(target.href, originUrl, config))
             throw new ProxyLimitError("Unsafe upstream redirect");
 
         let method = request.method;
