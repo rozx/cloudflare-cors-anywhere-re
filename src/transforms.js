@@ -11,6 +11,19 @@ export const MAX_TRANSFORM_BYTES = 2 * 1024 * 1024;
 const MAX_MATCHES = 500;
 const MAX_MATCH_TEXT = 10_000;
 const JSON_TYPE = "application/json; charset=utf-8";
+const IMPLIED_END_TAGS = new Set([
+    "li",
+    "dt",
+    "dd",
+    "p",
+    "option",
+    "optgroup",
+    "tr",
+    "td",
+    "th",
+    "rt",
+    "rp"
+]);
 const VOID_ELEMENTS = new Set([
     "area",
     "base",
@@ -59,6 +72,19 @@ async function readLimitedText(response) {
     for (const chunk of chunks) {
         bytes.set(chunk, offset);
         offset += chunk.byteLength;
+    }
+    return decodeText(bytes, response.headers.get("content-type"));
+}
+
+// Decode with the charset the upstream declares; unknown labels fall back to UTF-8.
+function decodeText(bytes, contentType) {
+    const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(contentType || "")?.[1];
+    if (charset) {
+        try {
+            return new TextDecoder(charset).decode(bytes);
+        } catch {
+            // Not a label this runtime knows.
+        }
     }
     return new TextDecoder().decode(bytes);
 }
@@ -342,6 +368,12 @@ export async function extractElements(response, selector) {
                     attrs: Object.fromEntries(element.attributes)
                 };
                 matches.push(match);
+                // The runtime never reports an implied end tag (<li>One<li>Two), so a new
+                // element of a tag whose end tag may be omitted closes open matches of the
+                // same tag. A nested list item therefore ends its parent item's text.
+                if (IMPLIED_END_TAGS.has(element.tagName))
+                    for (let i = open.length - 1; i >= 0; i--)
+                        if (open[i].tag === element.tagName) open.splice(i, 1);
                 // workerd's Element has no canHaveContent/selfClosing; void elements have
                 // no end tag, and onEndTag throws for any other element without one.
                 if (VOID_ELEMENTS.has(element.tagName)) return;

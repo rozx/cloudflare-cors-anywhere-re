@@ -594,3 +594,35 @@ test("passes 204 and 205 through untouched when a transform is requested", async
         assert.equal(text, "");
     }
 });
+
+test("format=json decodes the upstream charset", async () => {
+    const { text } = await runWorker(
+        new Request(proxyUrl("https://latin1.example/data.csv", "&format=json")),
+        {},
+        () =>
+            new Response(
+                new Uint8Array([0x6e, 0x61, 0x6d, 0x65, 0x0a, 0x41, 0x6e, 0x64, 0x72, 0xe9]),
+                {
+                    headers: { "Content-Type": "text/csv; charset=windows-1252" }
+                }
+            )
+    );
+    assert.deepEqual(JSON.parse(text), [{ name: "André" }]);
+});
+
+test("extract ends a match at an implied end tag", async () => {
+    globalThis.HTMLRewriter = FakeRewriter;
+    try {
+        const { text } = await runWorker(
+            new Request(proxyUrl("https://list.example/", "&extract=li")),
+            {},
+            () => new Response("<ul><li>One<li>Two</ul>")
+        );
+        assert.deepEqual(
+            JSON.parse(text).matches.map(m => m.text),
+            ["One", "Two"]
+        );
+    } finally {
+        delete globalThis.HTMLRewriter;
+    }
+});

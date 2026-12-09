@@ -10,6 +10,7 @@ import { buildUpstreamHeaders } from "./browser-headers.js";
 import { applyCorsHeaders } from "./cors.js";
 import { sanitizeLogValue, sanitizeUrlForLog } from "./log-redaction.js";
 import {
+    boundedStream,
     createRequestBudget,
     readRequestBody,
     limitResponseBody,
@@ -24,7 +25,7 @@ import {
 } from "./response-cache.js";
 import { NATIVE_OPTIONS, parseCacheTtl, parseRequestOptions } from "./request-options.js";
 import { applyTransforms, validateTransformOptions, wantsTransform } from "./transforms.js";
-import { errorResponse, isAllowedTarget } from "./security.js";
+import { MAX_REQUEST_BYTES, errorResponse, isAllowedTarget } from "./security.js";
 import { fetchWithPolicy } from "./upstream-fetch.js";
 
 const RETRYABLE_STATUS_CODES = new Set([403, 502, 503]);
@@ -115,8 +116,11 @@ export async function proxyRequest({
             );
         // A streamed body can be sent once; buffer it (at most MAX_REQUEST_BYTES) when a
         // backup may need to send it again.
+        // Read through the budget's signal so a stalled upload still ends at the deadline.
         if (body instanceof ReadableStream && backupServers.length)
-            body = await new Response(body).arrayBuffer();
+            body = await new Response(
+                boundedStream(body, MAX_REQUEST_BYTES, budget.signal, () => {}, 413)
+            ).arrayBuffer();
 
         const cacheKey =
             cacheTtl !== 0 && isCacheableRequest(request, sensitiveHeaders)
