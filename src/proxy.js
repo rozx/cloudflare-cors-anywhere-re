@@ -148,14 +148,17 @@ export async function proxyRequest({
             if (targets.some(target => target.preferred)) targets.push(targets.shift());
         }
         // Reads may move on after any failure and repeat the last target. A write may only
-        // move on when it surely did not run: a network error or a 403 block. A 502 or 503
-        // can follow a write the target already processed, so it is final.
-        const canRetry = (attemptIndex, status) =>
+        // move on when it surely did not run: a network error or a 403 block on the first
+        // response. A 502 or 503 can follow a write the target already processed, and a
+        // redirect means the target answered it, so both are final.
+        const canRetry = (attemptIndex, attempt, status) =>
             budget.remaining > 0 &&
             (isRead
                 ? attemptIndex + 1 < targets.length ||
                   (status !== 403 && attemptIndex < config.maxRetryAttempts)
-                : attemptIndex + 1 < targets.length && (status === undefined || status === 403));
+                : attemptIndex + 1 < targets.length &&
+                  !attempt.redirected &&
+                  (status === undefined || status === 403));
 
         for (let attemptIndex = 0; ; attemptIndex++) {
             const target = targets[Math.min(attemptIndex, targets.length - 1)];
@@ -176,6 +179,7 @@ export async function proxyRequest({
                 options: Object.fromEntries(routedOptions.map(name => [name, options[name]])),
                 signal: budget.signal
             };
+            const attempt = { redirected: false };
             let response;
             try {
                 response = await fetchWithPolicy(
@@ -196,7 +200,8 @@ export async function proxyRequest({
                         originUrl,
                         // A backup's headers may hold its credentials: never follow its
                         // redirects unless its entry allows it.
-                        isBackup: isBackup && !target.server.followRedirects
+                        isBackup: isBackup && !target.server.followRedirects,
+                        attempt
                     }
                 );
                 if (isBackup) response = await adapter.readResponse(response);
@@ -209,7 +214,7 @@ export async function proxyRequest({
                 if (target.preferred)
                     ctx.waitUntil(clearPreferredBackupServer(cacheEnv, targetUrl));
                 await resolveBackups();
-                if (canRetry(attemptIndex)) continue;
+                if (canRetry(attemptIndex, attempt)) continue;
                 throw error;
             }
 
@@ -217,7 +222,7 @@ export async function proxyRequest({
                 if (target.preferred)
                     ctx.waitUntil(clearPreferredBackupServer(cacheEnv, targetUrl));
                 await resolveBackups();
-                if (canRetry(attemptIndex, response.status)) {
+                if (canRetry(attemptIndex, attempt, response.status)) {
                     void response.body?.cancel().catch(() => {});
                     continue;
                 }
@@ -229,7 +234,13 @@ export async function proxyRequest({
             let upstreamHeaders = sanitizeUpstreamHeaders(response.headers);
             let responseBody;
             let transformed = false;
-            if (wantsTransform(options) && response.ok && request.method !== "HEAD") {
+            // 204 and 205 cannot carry a body, so there is nothing to transform.
+            if (
+                wantsTransform(options) &&
+                response.ok &&
+                ![204, 205].includes(response.status) &&
+                request.method !== "HEAD"
+            ) {
                 const result = await applyTransforms(response, upstreamHeaders, options);
                 upstreamHeaders = result.headers;
                 responseBody = new Response(result.body).body;

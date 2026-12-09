@@ -344,7 +344,8 @@ test("rejects an unknown format and an invalid cache value", async () => {
 });
 
 // A stand-in for the Workers HTMLRewriter: matches simple tag or .class selectors, and
-// sends a selector's text handler the text inside its matched elements.
+// sends a selector's text handler the text inside its matched elements. Its Element has
+// only what workerd's has here: tagName, attributes and onEndTag.
 class FakeRewriter {
     #handlers = [];
     on(selector, handler) {
@@ -389,7 +390,6 @@ class FakeRewriter {
                                 handler.element({
                                     tagName: tag,
                                     attributes: attributes[Symbol.iterator](),
-                                    selfClosing: Boolean(self),
                                     onEndTag: fn => {
                                         if (isVoid) throw new TypeError("No end tag.");
                                         entry.fns.push(fn);
@@ -556,4 +556,41 @@ test("the info page explains custom headers, cookies and request options", async
     assert.equal(response.status, 200);
     for (const phrase of ["x-cors-headers", "Set-Cookie", "cache=", "format=json", "extract="])
         assert.ok(text.includes(phrase), phrase);
+});
+
+test("never sends a write anywhere again once it was redirected", async () => {
+    const { response, calls } = await runWorker(
+        new Request(proxyUrl("https://redirect-write.example/create"), {
+            method: "POST",
+            body: "x"
+        }),
+        servers(BACKUP),
+        (request, n) =>
+            n === 1
+                ? new Response(null, {
+                      status: 303,
+                      headers: { Location: "https://redirect-write.example/result" }
+                  })
+                : new Response("blocked", { status: 403 })
+    );
+    assert.equal(response.status, 403);
+    assert.deepEqual(
+        calls.map(call => [call.method, new URL(call.url).hostname]),
+        [
+            ["POST", "redirect-write.example"],
+            ["GET", "redirect-write.example"]
+        ]
+    );
+});
+
+test("passes 204 and 205 through untouched when a transform is requested", async () => {
+    for (const status of [204, 205]) {
+        const { response, text } = await runWorker(
+            new Request(proxyUrl(`https://empty-${status}.example/`, "&format=json")),
+            {},
+            () => new Response(null, { status })
+        );
+        assert.equal(response.status, status);
+        assert.equal(text, "");
+    }
 });

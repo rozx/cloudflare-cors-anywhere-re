@@ -3,12 +3,18 @@ import { ProxyLimitError } from "./request-budget.js";
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-export async function fetchWithPolicy(initialRequest, { budget, config, originUrl, isBackup }) {
+// `attempt.redirected` is set once the first request got a redirect: the target has then
+// answered it, so a write must not be sent anywhere again.
+export async function fetchWithPolicy(
+    initialRequest,
+    { budget, config, originUrl, isBackup, attempt = {} }
+) {
     let request = initialRequest;
     for (;;) {
         budget.takeFetch();
         const response = await fetch(request);
         if (!REDIRECT_STATUSES.has(response.status)) return response;
+        attempt.redirected = true;
         void response.body?.cancel().catch(() => {});
 
         // A backup's headers may contain owner credentials. Never follow its redirects.

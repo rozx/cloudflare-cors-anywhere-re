@@ -342,7 +342,9 @@ export async function extractElements(response, selector) {
                     attrs: Object.fromEntries(element.attributes)
                 };
                 matches.push(match);
-                if (VOID_ELEMENTS.has(element.tagName) || element.selfClosing === true) return;
+                // workerd's Element has no canHaveContent/selfClosing; void elements have
+                // no end tag, and onEndTag throws for any other element without one.
+                if (VOID_ELEMENTS.has(element.tagName)) return;
                 try {
                     element.onEndTag(() => {
                         const index = open.lastIndexOf(match);
