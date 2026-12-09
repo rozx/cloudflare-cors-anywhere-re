@@ -1,6 +1,6 @@
 {
     "name": "cors-ferry",
-    "version": "1.3.18",
+    "version": "2.0.0",
     "description": "A CORS proxy for Cloudflare Workers with backup-server failover, custom headers and cookies, edge caching, and built-in JSON conversion and CSS extraction",
     "main": "index.js",
     "scripts": {
