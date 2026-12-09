@@ -43,6 +43,39 @@ const SENSITIVE_HEADER_NAMES = new Set([
     "x-access-token"
 ]);
 
+// Upstream headers a backup may see without being trusted with credentials: the browser
+// fingerprint, content negotiation and conditional requests. Any other header (a cookie,
+// an Authorization, x-goog-api-key, private-token, ...) may be a secret.
+const NON_CREDENTIAL_HEADERS = new Set([
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "content-language",
+    "content-type",
+    "dnt",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "pragma",
+    "priority",
+    "range",
+    "referer",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "x-cors-proxy-hop",
+    "x-requested-with"
+]);
+
+export function getCredentialHeaders(upstreamHeaders) {
+    const names = [];
+    for (const [name] of upstreamHeaders)
+        if (!NON_CREDENTIAL_HEADERS.has(name) && !name.startsWith("sec-")) names.push(name);
+    return names;
+}
+
 export function getSensitiveHeadersForBackup(request, customHeaders) {
     const detectedHeaders = [];
 
@@ -115,7 +148,7 @@ export async function buildBackupAttemptTargets(env, ctx, targetUrl, backupServe
         url: buildBackupTargetUrl(server.template, targetUrl),
         mode: "backup",
         backupServer: server.template,
-        backupHeaders: server.headers,
+        server,
         preferred: preferredBackupCacheHit && server.template === preferredBackupServer
     }));
 }
