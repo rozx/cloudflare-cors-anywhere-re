@@ -22,6 +22,9 @@ Module layout (src/):
   proxy.js            upstream fetch with retries and backup failover
   response-cache.js   10-minute edge cache for anonymous GET responses
   backup-targets.js   backup server ordering and URL building
+  backup-adapters/    how each kind of backup server takes a request (template adapter)
+  request-options.js  x-cors-<name> request options (cache TTL, format, extract, backup-only)
+  transforms.js       native format=json and extract=<selector> response transforms
   backup-cache.js     preferred backup server cache (memory + KV)
   browser-headers.js  browser fingerprint headers for upstream requests
   info-page.js        info page shown without a target URL

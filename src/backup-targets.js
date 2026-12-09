@@ -115,7 +115,7 @@ export async function buildBackupAttemptTargets(env, ctx, targetUrl, backupServe
         url: buildBackupTargetUrl(server.template, targetUrl),
         mode: "backup",
         backupServer: server.template,
-        backupHeaders: server.headers,
+        server,
         preferred: preferredBackupCacheHit && server.template === preferredBackupServer
     }));
 }

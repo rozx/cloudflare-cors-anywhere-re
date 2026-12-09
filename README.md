@@ -18,6 +18,22 @@ Use the target API's normal method, headers, and body for POST, PUT, PATCH, or D
 
 The proxy sends a consistent browser identity upstream: the client's own `User-Agent`, `Sec-Ch-*`, `Sec-Fetch-*` and `Upgrade-Insecure-Requests` headers are not forwarded. To use a specific User-Agent, send it in the `x-cors-headers` JSON header (for example `{"User-Agent":"MyApp/1.0"}`); the browser identity headers are then omitted.
 
+### Request options
+
+Send an option as an `x-cors-<name>` header, or as a `<name>` query parameter next to `?url=`:
+
+| Option | Values | Effect |
+| --- | --- | --- |
+| `cache` | seconds (`60`) or `30s`/`5m`/`1h`; `0` or `off` | Edge cache TTL for anonymous GET responses, 5 s to 24 h (default 10 minutes). A stored copy older than the TTL you ask for is refetched. `off` bypasses the cache. |
+| `format` | `json` | Converts a CSV, XML, RSS or Atom response to JSON. JSON passes through. RSS and Atom become `{type, title, link, items:[…]}`; other XML becomes a tree with `@attr` and `#text` keys. |
+| `extract` | a CSS selector | Returns `{selector, count, matches:[{tag, text, attrs}]}` for the matching HTML elements (at most 500). |
+
+```js
+fetch(`https://your-worker.example/?url=${encodeURIComponent(page)}&extract=h2.title`);
+```
+
+These options are handled by the proxy itself, including when a request goes through a backup. `format` and `extract` read the whole response (2 MiB at most) and apply only to 2xx responses; they use CPU time, so keep inputs small on Workers Free. A backup server can declare further options of its own (see below); a request that uses one goes only to a backup that supports it.
+
 ## Limits and costs
 
 | Limit | Default |
@@ -33,7 +49,7 @@ Rate limits are approximate and apply per Cloudflare location, not globally. HTT
 
 **For no Worker usage charges, keep the account on Workers Free.** Its 100,000-request daily quota is shared across the account. Abuse can exhaust that quota and cause downtime. Paid plans can incur usage charges; these rate limits are not a spending cap. See [Cloudflare's limits](https://developers.cloudflare.com/workers/platform/limits/).
 
-Backups, persistent KV caching, and automatic retries are disabled by default. Anonymous GET responses with status 200 are cached for 10 minutes per Cloudflare location, keyed by target URL, `x-cors-headers`, `Accept` and `Accept-Language`; requests with credentials or other custom headers bypass the cache. The `x-cors-cache` response header reports `HIT` or `MISS`. Workers Logs are enabled in `wrangler.toml` and record target URLs, including query strings; set `[observability] enabled = false` to turn them off. Enabling a third-party backup can incur separate charges. Write requests are never replayed, and upstream 429 responses are never retried.
+Backups, persistent KV caching, and automatic retries are disabled by default. Anonymous GET responses with status 200 are cached for 10 minutes (or the `cache` option) per Cloudflare location, keyed by target URL, `x-cors-headers`, `Accept`, `Accept-Language` and the `format`/`extract` options; requests with credentials or other custom headers bypass the cache. The `x-cors-cache` response header reports `HIT` or `MISS`. Workers Logs are enabled in `wrangler.toml` and record target URLs, including query strings; set `[observability] enabled = false` to turn them off. Enabling a third-party backup can incur separate charges. Write requests are never repeated against the same target, and upstream 429 responses are never retried.
 
 ## Deploy your own
 
@@ -68,7 +84,40 @@ Set these environment variables in Cloudflare or in `wrangler.toml` under `[vars
 
 Origin rules are browser policy, not authentication: non-browser clients can spoof `Origin`. Invalid access rules fail closed. Change rate thresholds in the `[[ratelimits]]` sections; use namespace IDs unique to your account.
 
-Optional backup settings are defined in [src/config.js](src/config.js). Set `ENABLE_BACKUP_FALLBACK`, `ENABLE_BACKUP_KV` and `MAX_RETRY_ATTEMPTS` in the Cloudflare Dashboard, not in `wrangler.toml` `[vars]`, which would overwrite the Dashboard values on every deploy. With `ENABLE_BACKUP_FALLBACK = "true"`, blocked GET/HEAD requests (403/502/503) fail over to up to two `BACKUP_CORS_SERVERS`; each failover is an extra billable subrequest. After a successful failover, that domain goes to the backup first for up to 15 minutes (per isolate, in memory), with direct as the last resort. Keep `ENABLE_BACKUP_KV` off for the public, free deployment.
+Optional backup settings are defined in [src/config.js](src/config.js). Set `ENABLE_BACKUP_FALLBACK`, `ENABLE_BACKUP_KV` and `MAX_RETRY_ATTEMPTS` in the Cloudflare Dashboard, not in `wrangler.toml` `[vars]`, which would overwrite the Dashboard values on every deploy. With `ENABLE_BACKUP_FALLBACK = "true"`, blocked requests fail over to up to two `BACKUP_CORS_SERVERS` that can carry them (see below); each failover is an extra billable subrequest. After a successful failover, that domain goes to the backup first for up to 15 minutes (per isolate, in memory), with direct as the last resort. Keep `ENABLE_BACKUP_KV` off for the public, free deployment.
+
+### Backup servers
+
+`BACKUP_CORS_SERVERS` is a JSON array. A plain string such as `"https://backup.example/?url={url}"` or a `{"url", "headers"}` object is a read-only backup: it receives GET/HEAD requests, and requests with credentials only when the caller adds `allowSensitive=true`. An entry can declare more:
+
+```json
+[{
+  "name": "my-backup",
+  "url": "https://backup.example/?url={url}",
+  "auth": { "header": "X-API-Key", "value": "YOUR_KEY" },
+  "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+  "headerMode": "forward",
+  "credentials": true,
+  "cookies": true,
+  "options": { "callback": { "query": "callback" } }
+}]
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `url` | required | Template; `{url}` becomes the encoded target URL. |
+| `adapter` | `template` | How the backup takes requests; see [src/backup-adapters](src/backup-adapters). |
+| `auth` | none | The backup's own key, sent as this header. If the client already sends a header with that name for the target, this backup is skipped. |
+| `headers` | `{}` | Extra headers sent to the backup. |
+| `methods` | `["GET","HEAD"]` | Methods the backup may carry. |
+| `body` | true if `methods` has a write method | Whether request bodies may be sent. |
+| `headerMode` | `forward` | `forward` sends the target headers as headers; `x-cors-headers` packs them into one `x-cors-headers` JSON header (for proxies that drop `Cookie` or `User-Agent`); `none` sends only `Content-Type`. |
+| `credentials` | `false` | Trust this backup with `Authorization`, `Cookie` and API-key headers without `allowSensitive=true`. |
+| `cookies` | `true` | Set `false` to keep requests with a `Cookie` away from this backup. |
+| `followRedirects` | `false` | Follow the backup's redirects. Off, so its key cannot leak. |
+| `options` | `{}` | Backup-only request options, each mapped to a `{"header"}` or `{"query"}` name. `cache`, `format` and `extract` cannot be declared: the proxy handles them. |
+
+Read requests fail over on a network error, 403, 502 or 503. A write (POST, PUT, PATCH, DELETE) fails over only on a network error or 403: after a 502 or 503 the target may already have run it, so the response is returned as is. A write body sent to a backup is buffered in memory (1 MiB at most). Invalid entries are skipped with a log warning.
 
 ## Development
 

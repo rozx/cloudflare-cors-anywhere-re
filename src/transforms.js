@@ -1,0 +1,317 @@
+// Native response transforms, requested with request options:
+//   format=json  converts CSV, XML, RSS or Atom to JSON (JSON passes through unchanged)
+//   extract=<css selector>  returns the matching HTML elements as JSON
+// Both read the whole body, so they apply to bodies of at most MAX_TRANSFORM_BYTES and
+// cost CPU time; keep inputs small on Workers Free.
+
+import { ProxyLimitError } from "./request-budget.js";
+
+export const TRANSFORM_OPTIONS = ["format", "extract"];
+export const MAX_TRANSFORM_BYTES = 2 * 1024 * 1024;
+const MAX_MATCHES = 500;
+const MAX_MATCH_TEXT = 10_000;
+const JSON_TYPE = "application/json; charset=utf-8";
+
+export function validateTransformOptions(options) {
+    if (options.format !== undefined && options.format.toLowerCase() !== "json")
+        throw new Error("format must be json");
+}
+
+export function wantsTransform(options) {
+    return TRANSFORM_OPTIONS.some(name => options[name] !== undefined);
+}
+
+async function readLimitedText(response) {
+    if (Number(response.headers.get("content-length")) > MAX_TRANSFORM_BYTES)
+        throw new ProxyLimitError("Response too large to transform");
+    const reader = response.body?.getReader();
+    if (!reader) return "";
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_TRANSFORM_BYTES) {
+            void reader.cancel().catch(() => {});
+            throw new ProxyLimitError("Response too large to transform");
+        }
+        chunks.push(value);
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Apply the requested transforms to a successful upstream response.
+ * Returns {body, headers}; extract wins over format, as one result can only have one shape.
+ */
+export async function applyTransforms(response, headers, options) {
+    let json;
+    if (options.extract !== undefined) {
+        json = await extractElements(response, options.extract);
+    } else {
+        const text = await readLimitedText(response);
+        json = convertToJson(text, headers.get("content-type") || "");
+    }
+    const out = new Headers(headers);
+    for (const name of ["content-length", "content-encoding", "etag", "last-modified"])
+        out.delete(name);
+    out.set("content-type", JSON_TYPE);
+    return { body: json, headers: out };
+}
+
+// ---------- format=json ----------
+
+export function convertToJson(text, contentType) {
+    const trimmed = text.trim();
+    if (!trimmed) return "{}";
+    try {
+        JSON.parse(trimmed);
+        return trimmed;
+    } catch {
+        // Not JSON; detect the format below.
+    }
+    const type = contentType.toLowerCase();
+    if (type.includes("csv") || (!trimmed.startsWith("<") && looksLikeCsv(trimmed)))
+        return JSON.stringify(csvToObjects(trimmed));
+    if (/xml|rss|atom/.test(type) || trimmed.startsWith("<"))
+        return JSON.stringify(xmlToJson(trimmed));
+    return JSON.stringify({ content_type: contentType, body: text });
+}
+
+function looksLikeCsv(text) {
+    const lines = text.split("\n", 3);
+    if (lines.length < 2) return false;
+    const commas = line => (line.match(/,/g) || []).length;
+    return commas(lines[0]) > 0 && commas(lines[0]) === commas(lines[1]);
+}
+
+// RFC 4180 rows: quoted fields may hold commas, quotes ("") and line breaks.
+export function parseCsv(text) {
+    const rows = [];
+    let row = [];
+    let field = "";
+    let quoted = false;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quoted) {
+            if (c === '"' && text[i + 1] === '"') {
+                field += '"';
+                i++;
+            } else if (c === '"') quoted = false;
+            else field += c;
+        } else if (c === '"' && field === "") quoted = true;
+        else if (c === ",") {
+            row.push(field);
+            field = "";
+        } else if (c === "\n" || c === "\r") {
+            if (c === "\r" && text[i + 1] === "\n") i++;
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+        } else field += c;
+    }
+    if (field !== "" || row.length) {
+        row.push(field);
+        rows.push(row);
+    }
+    return rows;
+}
+
+function csvToObjects(text) {
+    const [header = [], ...rows] = parseCsv(text);
+    const keys = header.map((name, i) => name.trim() || `col_${i}`);
+    return rows.map(row => Object.fromEntries(keys.map((key, i) => [key, row[i] ?? ""])));
+}
+
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+
+export function decodeEntities(text) {
+    return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+        if (entity[0] === "#") {
+            const code =
+                entity[1] === "x" || entity[1] === "X"
+                    ? parseInt(entity.slice(2), 16)
+                    : parseInt(entity.slice(1), 10);
+            return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+        }
+        return ENTITIES[entity.toLowerCase()] ?? match;
+    });
+}
+
+// A small non-validating XML parser: elements, attributes, text, CDATA. Comments,
+// processing instructions and DOCTYPE are skipped. Returns the root node.
+export function parseXml(text) {
+    const root = { name: "", attrs: {}, text: "", children: [] };
+    const stack = [root];
+    const tagPattern =
+        /<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE(?:[^[>]|\[[\s\S]*?\])*>|<\/\s*([^\s>]+)\s*>|<([^\s/>]+)((?:\s+[^\s=/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>/gi;
+    let last = 0;
+    let match;
+    while ((match = tagPattern.exec(text))) {
+        const current = stack[stack.length - 1];
+        current.text += decodeEntities(text.slice(last, match.index));
+        last = tagPattern.lastIndex;
+        const [, cdata, closing, opening, rawAttrs, selfClosing] = match;
+        if (cdata !== undefined) current.text += cdata;
+        else if (closing !== undefined) {
+            const name = localName(closing);
+            const index = stack.findLastIndex(node => node.name === name);
+            if (index > 0) stack.length = index;
+        } else if (opening !== undefined) {
+            const node = { name: localName(opening), attrs: {}, text: "", children: [] };
+            for (const [, key, , dq, sq, bare] of rawAttrs.matchAll(
+                /([^\s=/>]+)(\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g
+            ))
+                node.attrs[localName(key)] = decodeEntities(dq ?? sq ?? bare ?? "");
+            current.children.push(node);
+            if (!selfClosing) stack.push(node);
+        }
+    }
+    const top = root.children[0];
+    if (!top) throw new ProxyLimitError("Response is not valid XML", 422);
+    return top;
+}
+
+function localName(name) {
+    const colon = name.indexOf(":");
+    return colon >= 0 && !name.startsWith("xmlns") ? name.slice(colon + 1) : name;
+}
+
+function child(node, name) {
+    return node?.children.find(c => c.name === name);
+}
+
+function childText(node, name) {
+    return (child(node, name)?.text || "").trim();
+}
+
+function alternateLink(node) {
+    const links = node.children.filter(c => c.name === "link");
+    const link = links.find(l => !l.attrs.rel || l.attrs.rel === "alternate") || links[0];
+    return (link?.attrs.href || link?.text || "").trim();
+}
+
+function nodeToValue(node) {
+    const text = node.text.trim();
+    if (!node.children.length && !Object.keys(node.attrs).length) return text;
+    const value = {};
+    for (const [key, attr] of Object.entries(node.attrs)) value[`@${key}`] = attr;
+    if (text) value["#text"] = text;
+    for (const c of node.children) {
+        const v = nodeToValue(c);
+        if (!Object.hasOwn(value, c.name)) value[c.name] = v;
+        else if (Array.isArray(value[c.name])) value[c.name].push(v);
+        else value[c.name] = [value[c.name], v];
+    }
+    return value;
+}
+
+export function xmlToJson(text) {
+    const root = parseXml(text);
+    if (root.name === "rss" || root.name === "RDF") {
+        const channel = child(root, "channel") || root;
+        const items = (root.name === "RDF" ? root : channel).children.filter(
+            c => c.name === "item"
+        );
+        return {
+            type: "rss",
+            title: childText(channel, "title"),
+            link: childText(channel, "link"),
+            description: childText(channel, "description"),
+            items: items.map(item => ({
+                title: childText(item, "title"),
+                link: childText(item, "link"),
+                description: childText(item, "description"),
+                pubDate: childText(item, "pubDate") || childText(item, "date"),
+                guid: childText(item, "guid")
+            }))
+        };
+    }
+    if (root.name === "feed") {
+        return {
+            type: "atom",
+            title: childText(root, "title"),
+            link: alternateLink(root),
+            updated: childText(root, "updated"),
+            items: root.children
+                .filter(c => c.name === "entry")
+                .map(entry => ({
+                    title: childText(entry, "title"),
+                    link: alternateLink(entry),
+                    description: childText(entry, "summary") || childText(entry, "content"),
+                    updated: childText(entry, "updated"),
+                    id: childText(entry, "id")
+                }))
+        };
+    }
+    return { [root.name]: nodeToValue(root) };
+}
+
+// ---------- extract=<selector> ----------
+
+/**
+ * Collect the elements matching a CSS selector with the Workers HTMLRewriter, which parses
+ * the stream natively. Each match has its tag, attributes and whitespace-collapsed text.
+ */
+export async function extractElements(response, selector) {
+    if (typeof HTMLRewriter === "undefined")
+        throw new ProxyLimitError("CSS extract is not available", 501);
+    if (Number(response.headers.get("content-length")) > MAX_TRANSFORM_BYTES)
+        throw new ProxyLimitError("Response too large to transform");
+    const matches = [];
+    const open = [];
+    let rewriter;
+    try {
+        rewriter = new HTMLRewriter().on(selector, {
+            element(element) {
+                if (matches.length >= MAX_MATCHES) return;
+                const match = {
+                    tag: element.tagName,
+                    text: "",
+                    attrs: Object.fromEntries(element.attributes)
+                };
+                matches.push(match);
+                if (!element.canHaveContent || element.selfClosing) return;
+                open.push(match);
+                element.onEndTag(() => {
+                    const index = open.lastIndexOf(match);
+                    if (index >= 0) open.splice(index, 1);
+                });
+            }
+        });
+    } catch {
+        throw new ProxyLimitError("Invalid CSS selector", 400);
+    }
+    rewriter.onDocument({
+        text(chunk) {
+            for (const match of open)
+                if (match.text.length < MAX_MATCH_TEXT) match.text += chunk.text;
+        }
+    });
+    // Drive the rewriter, counting bytes so a large page stops at the transform limit.
+    let size = 0;
+    const reader = rewriter.transform(response).body?.getReader();
+    while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_TRANSFORM_BYTES) {
+            void reader.cancel().catch(() => {});
+            throw new ProxyLimitError("Response too large to transform");
+        }
+    }
+    for (const match of matches)
+        match.text = decodeEntities(match.text)
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, MAX_MATCH_TEXT);
+    return JSON.stringify({ selector, count: matches.length, matches });
+}

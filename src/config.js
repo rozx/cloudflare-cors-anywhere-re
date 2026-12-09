@@ -1,4 +1,6 @@
+import { getBackupAdapter } from "./backup-adapters/index.js";
 import { sanitizeLogValue, sanitizeUrlForLog } from "./log-redaction.js";
+import { NATIVE_OPTIONS, RESERVED_OPTION_NAMES } from "./request-options.js";
 
 // Configuration: Default values (used as fallback if env vars are unavailable)
 const DEFAULT_BLACKLIST_URLS = []; // regexp for blacklisted urls
@@ -87,6 +89,89 @@ function normalizeBackupCorsHeaders(rawHeaders, indexForError) {
     return normalizedHeaders;
 }
 
+const BACKUP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+const BACKUP_HEADER_MODES = ["forward", "x-cors-headers", "none"];
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+function optionalBoolean(value, fallback, field) {
+    if (value === undefined) return fallback;
+    if (typeof value !== "boolean") throw new Error(`${field} must be true or false`);
+    return value;
+}
+
+/**
+ * What a backup server can carry, from the optional fields of a BACKUP_CORS_SERVERS entry.
+ * A plain string or {url, headers} entry gets the defaults: GET/HEAD only, no body,
+ * no credentials unless the caller passes allowSensitive=true, and no options.
+ */
+function normalizeBackupCapabilities(entry, index) {
+    const adapter = entry.adapter === undefined ? "template" : entry.adapter;
+    if (typeof adapter !== "string" || !getBackupAdapter(adapter))
+        throw new Error(`unknown adapter ${String(adapter)}`);
+
+    let methods = ["GET", "HEAD"];
+    if (entry.methods !== undefined) {
+        if (!Array.isArray(entry.methods) || !entry.methods.length)
+            throw new Error("methods must be a non-empty array");
+        methods = entry.methods.map(method => String(method).toUpperCase());
+        const unknown = methods.find(method => !BACKUP_METHODS.includes(method));
+        if (unknown) throw new Error(`unsupported method ${unknown}`);
+    }
+
+    const headerMode = entry.headerMode === undefined ? "forward" : entry.headerMode;
+    if (!BACKUP_HEADER_MODES.includes(headerMode))
+        throw new Error(`headerMode must be one of ${BACKUP_HEADER_MODES.join(", ")}`);
+
+    let auth = null;
+    if (entry.auth !== undefined && entry.auth !== null) {
+        const { header, value } = entry.auth;
+        if (typeof header !== "string" || !HEADER_NAME.test(header) || typeof value !== "string")
+            throw new Error("auth must be {header, value} strings");
+        auth = { header: header.toLowerCase(), value };
+    }
+
+    // Request options the server understands, e.g. {"cache": {"header": "X-Cors-Cache"}}.
+    const options = {};
+    if (entry.options !== undefined) {
+        if (!entry.options || typeof entry.options !== "object" || Array.isArray(entry.options))
+            throw new Error("options must be an object");
+        for (const [rawName, mapping] of Object.entries(entry.options)) {
+            const name = rawName.toLowerCase();
+            if (!/^[a-z0-9-]{1,32}$/.test(name) || RESERVED_OPTION_NAMES.has(name))
+                throw new Error(`invalid option name ${rawName}`);
+            if (NATIVE_OPTIONS.has(name))
+                throw new Error(`options.${name} is handled by this proxy, not by backups`);
+            const header = mapping?.header;
+            const query = mapping?.query;
+            if (
+                (header === undefined) === (query === undefined) ||
+                (header !== undefined &&
+                    (typeof header !== "string" || !HEADER_NAME.test(header))) ||
+                (query !== undefined && (typeof query !== "string" || !query))
+            )
+                throw new Error(`options.${name} must be {header} or {query}`);
+            options[name] = header !== undefined ? { header } : { query };
+        }
+    }
+
+    return {
+        name: typeof entry.name === "string" && entry.name ? entry.name : `backup-${index}`,
+        adapter,
+        methods,
+        body: optionalBoolean(
+            entry.body,
+            methods.some(method => !["GET", "HEAD"].includes(method)),
+            "body"
+        ),
+        headerMode,
+        auth,
+        cookies: optionalBoolean(entry.cookies, true, "cookies"),
+        credentials: optionalBoolean(entry.credentials, false, "credentials"),
+        followRedirects: optionalBoolean(entry.followRedirects, false, "followRedirects"),
+        options
+    };
+}
+
 function normalizeBackupCorsServerEntries(parsedBackupServers) {
     if (!Array.isArray(parsedBackupServers)) {
         return [];
@@ -98,6 +183,7 @@ function normalizeBackupCorsServerEntries(parsedBackupServers) {
     parsedBackupServers.forEach((serverEntry, index) => {
         let rawTemplate = "";
         let rawHeaders = null;
+        let entry = {};
 
         if (typeof serverEntry === "string") {
             rawTemplate = serverEntry;
@@ -109,6 +195,7 @@ function normalizeBackupCorsServerEntries(parsedBackupServers) {
                       ? serverEntry.server
                       : "";
             rawHeaders = serverEntry.headers;
+            entry = serverEntry;
         } else {
             return;
         }
@@ -140,10 +227,23 @@ function normalizeBackupCorsServerEntries(parsedBackupServers) {
         }
         seenTemplates.add(templateWithoutTrailingSlash);
 
+        let capabilities;
+        try {
+            capabilities = normalizeBackupCapabilities(entry, index);
+        } catch (e) {
+            console.warn(
+                `[${new Date().toISOString()}] ⚠️  Skipping backup server at index ${index}: ${sanitizeLogValue(
+                    e.message
+                )}`
+            );
+            return;
+        }
+
         normalizedServers.push({
             template: templateWithoutTrailingSlash,
             origin,
-            headers: normalizeBackupCorsHeaders(rawHeaders, index)
+            headers: normalizeBackupCorsHeaders(rawHeaders, index),
+            ...capabilities
         });
     });
 
