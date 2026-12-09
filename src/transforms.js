@@ -11,6 +11,22 @@ export const MAX_TRANSFORM_BYTES = 2 * 1024 * 1024;
 const MAX_MATCHES = 500;
 const MAX_MATCH_TEXT = 10_000;
 const JSON_TYPE = "application/json; charset=utf-8";
+const VOID_ELEMENTS = new Set([
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr"
+]);
 
 export function validateTransformOptions(options) {
     if (options.format !== undefined && options.format.toLowerCase() !== "json")
@@ -134,7 +150,7 @@ function csvToObjects(text) {
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 
 export function decodeEntities(text) {
-    return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+    return text.replace(/&(#x[0-9a-f]{1,8}|#\d{1,8}|[a-z]{1,32});/gi, (match, entity) => {
         if (entity[0] === "#") {
             const code =
                 entity[1] === "x" || entity[1] === "X"
@@ -147,37 +163,83 @@ export function decodeEntities(text) {
 }
 
 // A small non-validating XML parser: elements, attributes, text, CDATA. Comments,
-// processing instructions and DOCTYPE are skipped. Returns the root node.
+// processing instructions and DOCTYPE are skipped. It scans each character once, so
+// hostile input cannot make it backtrack. Returns the root element.
 export function parseXml(text) {
     const root = { name: "", attrs: {}, text: "", children: [] };
     const stack = [root];
-    const tagPattern =
-        /<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE(?:[^[>]|\[[\s\S]*?\])*>|<\/\s*([^\s>]+)\s*>|<([^\s/>]+)((?:\s+[^\s=/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>/gi;
-    let last = 0;
-    let match;
-    while ((match = tagPattern.exec(text))) {
+    const skipTo = (from, terminator) => {
+        const at = text.indexOf(terminator, from);
+        return at < 0 ? text.length : at + terminator.length;
+    };
+    let i = 0;
+    while (i < text.length) {
         const current = stack[stack.length - 1];
-        current.text += decodeEntities(text.slice(last, match.index));
-        last = tagPattern.lastIndex;
-        const [, cdata, closing, opening, rawAttrs, selfClosing] = match;
-        if (cdata !== undefined) current.text += cdata;
-        else if (closing !== undefined) {
-            const name = localName(closing);
-            const index = stack.findLastIndex(node => node.name === name);
-            if (index > 0) stack.length = index;
-        } else if (opening !== undefined) {
-            const node = { name: localName(opening), attrs: {}, text: "", children: [] };
-            for (const [, key, , dq, sq, bare] of rawAttrs.matchAll(
-                /([^\s=/>]+)(\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g
-            ))
-                node.attrs[localName(key)] = decodeEntities(dq ?? sq ?? bare ?? "");
-            current.children.push(node);
-            if (!selfClosing) stack.push(node);
+        const lt = text.indexOf("<", i);
+        if (lt < 0) {
+            current.text += decodeEntities(text.slice(i));
+            break;
+        }
+        current.text += decodeEntities(text.slice(i, lt));
+        if (text.startsWith("<![CDATA[", lt)) {
+            const close = text.indexOf("]]>", lt + 9);
+            current.text += text.slice(lt + 9, close < 0 ? text.length : close);
+            i = close < 0 ? text.length : close + 3;
+        } else if (text.startsWith("<!--", lt)) {
+            i = skipTo(lt + 4, "-->");
+        } else if (text.startsWith("<?", lt)) {
+            i = skipTo(lt + 2, "?>");
+        } else if (text.startsWith("<!", lt)) {
+            // DOCTYPE, possibly with an internal [subset].
+            let depth = 0;
+            i = lt + 2;
+            while (i < text.length && (text[i] !== ">" || depth > 0)) {
+                if (text[i] === "[") depth++;
+                else if (text[i] === "]") depth--;
+                i++;
+            }
+            i++;
+        } else {
+            // A tag ends at the first ">" outside a quoted attribute value.
+            let quote = null;
+            let j = lt + 1;
+            while (j < text.length && (quote || text[j] !== ">")) {
+                if (quote) {
+                    if (text[j] === quote) quote = null;
+                } else if (text[j] === '"' || text[j] === "'") quote = text[j];
+                j++;
+            }
+            if (j >= text.length) break;
+            parseTag(text.slice(lt + 1, j), stack);
+            i = j + 1;
         }
     }
     const top = root.children[0];
     if (!top) throw new ProxyLimitError("Response is not valid XML", 422);
     return top;
+}
+
+function parseTag(tag, stack) {
+    if (tag.startsWith("/")) {
+        const name = localName(tag.slice(1).trim());
+        const index = stack.findLastIndex(node => node.name === name);
+        if (index > 0) stack.length = index;
+        return;
+    }
+    const selfClosing = tag.endsWith("/");
+    const body = selfClosing ? tag.slice(0, -1) : tag;
+    const nameEnd = body.search(/[\s]/);
+    const name = nameEnd < 0 ? body : body.slice(0, nameEnd);
+    if (!name) return;
+    const node = { name: localName(name), attrs: {}, text: "", children: [] };
+    if (nameEnd >= 0) {
+        for (const [, key, dq, sq, bare] of body
+            .slice(nameEnd)
+            .matchAll(/([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+)))?/g))
+            node.attrs[localName(key)] = decodeEntities(dq ?? sq ?? bare ?? "");
+    }
+    stack[stack.length - 1].children.push(node);
+    if (!selfClosing) stack.push(node);
 }
 
 function localName(name) {
@@ -267,6 +329,7 @@ export async function extractElements(response, selector) {
     if (Number(response.headers.get("content-length")) > MAX_TRANSFORM_BYTES)
         throw new ProxyLimitError("Response too large to transform");
     const matches = [];
+    // Matched elements whose end tag has not been seen yet; their text is still growing.
     const open = [];
     let rewriter;
     try {
@@ -279,23 +342,27 @@ export async function extractElements(response, selector) {
                     attrs: Object.fromEntries(element.attributes)
                 };
                 matches.push(match);
-                if (!element.canHaveContent || element.selfClosing) return;
+                if (VOID_ELEMENTS.has(element.tagName) || element.selfClosing === true) return;
+                try {
+                    element.onEndTag(() => {
+                        const index = open.lastIndexOf(match);
+                        if (index >= 0) open.splice(index, 1);
+                    });
+                } catch {
+                    return; // No end tag to wait for.
+                }
                 open.push(match);
-                element.onEndTag(() => {
-                    const index = open.lastIndexOf(match);
-                    if (index >= 0) open.splice(index, 1);
-                });
+            },
+            // Called only for text inside a matched element, so a match whose end tag the
+            // page omits stops growing once the parser leaves it.
+            text(chunk) {
+                for (const match of open)
+                    if (match.text.length < MAX_MATCH_TEXT) match.text += chunk.text;
             }
         });
     } catch {
         throw new ProxyLimitError("Invalid CSS selector", 400);
     }
-    rewriter.onDocument({
-        text(chunk) {
-            for (const match of open)
-                if (match.text.length < MAX_MATCH_TEXT) match.text += chunk.text;
-        }
-    });
     // Drive the rewriter, counting bytes so a large page stops at the transform limit.
     let size = 0;
     const reader = rewriter.transform(response).body?.getReader();

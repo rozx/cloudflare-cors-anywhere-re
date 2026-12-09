@@ -305,6 +305,11 @@ test("format=json converts CSV, RSS, Atom and XML; JSON passes through", async (
     for (const [type, body, expected] of cases) {
         assert.deepEqual(JSON.parse(convertToJson(body, type)), expected, type);
     }
+    // Unterminated comments and tags must not make the parser backtrack.
+    const started = Date.now();
+    assert.throws(() => convertToJson("<!--".repeat(200_000), "application/xml"));
+    convertToJson("<a>" + "<b".repeat(200_000), "application/xml");
+    assert.ok(Date.now() - started < 1000, "XML parser took too long on hostile input");
     assert.deepEqual(parseCsv('a,b\r\n1,"2\n3"\r\n'), [
         ["a", "b"],
         ["1", "2\n3"]
@@ -338,17 +343,13 @@ test("rejects an unknown format and an invalid cache value", async () => {
     }
 });
 
-// A stand-in for the Workers HTMLRewriter: matches simple tag or .class selectors.
+// A stand-in for the Workers HTMLRewriter: matches simple tag or .class selectors, and
+// sends a selector's text handler the text inside its matched elements.
 class FakeRewriter {
     #handlers = [];
-    #documentText = null;
     on(selector, handler) {
         if (!/^\.?[a-z0-9-]+$/i.test(selector)) throw new TypeError("bad selector");
         this.#handlers.push([selector, handler]);
-        return this;
-    }
-    onDocument(handler) {
-        this.#documentText = handler.text;
         return this;
     }
     transform(response) {
@@ -360,7 +361,10 @@ class FakeRewriter {
                     let last = 0;
                     for (const m of html.matchAll(/<(\/?)([a-z0-9]+)([^>]*?)(\/?)>/gi)) {
                         const text = html.slice(last, m.index);
-                        if (text) this.#documentText?.({ text });
+                        if (text)
+                            for (const [selector, handler] of this.#handlers)
+                                if (ends.some(e => e.matched.has(selector)))
+                                    handler.text?.({ text });
                         last = m.index + m[0].length;
                         const [, closing, tag, rawAttrs, self] = m;
                         if (closing) {
@@ -375,18 +379,21 @@ class FakeRewriter {
                             /\s+/
                         );
                         const isVoid = ["img", "br"].includes(tag) || Boolean(self);
-                        const entry = { tag, fns: [] };
+                        const entry = { tag, fns: [], matched: new Set() };
                         for (const [selector, handler] of this.#handlers) {
                             const hit = selector.startsWith(".")
                                 ? classes.includes(selector.slice(1))
                                 : selector === tag;
+                            if (hit) entry.matched.add(selector);
                             if (hit)
                                 handler.element({
                                     tagName: tag,
                                     attributes: attributes[Symbol.iterator](),
-                                    canHaveContent: !isVoid,
                                     selfClosing: Boolean(self),
-                                    onEndTag: fn => entry.fns.push(fn)
+                                    onEndTag: fn => {
+                                        if (isVoid) throw new TypeError("No end tag.");
+                                        entry.fns.push(fn);
+                                    }
                                 });
                         }
                         if (!isVoid) ends.push(entry);
@@ -540,4 +547,13 @@ test("transformed responses are cached separately from raw ones", async () => {
     } finally {
         restore();
     }
+});
+
+test("the info page explains custom headers, cookies and request options", async () => {
+    const { response, text } = await runWorker(new Request(`${WORKER_ORIGIN}/`), {}, () => {
+        throw new Error("no upstream call expected");
+    });
+    assert.equal(response.status, 200);
+    for (const phrase of ["x-cors-headers", "Set-Cookie", "cache=", "format=json", "extract="])
+        assert.ok(text.includes(phrase), phrase);
 });
