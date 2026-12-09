@@ -1,6 +1,16 @@
-# Cloudflare CORS Anywhere
+# CORS Ferry
 
-A public CORS proxy running on Cloudflare Workers. It forwards HTTP requests and adds the headers browsers need for cross-origin access.
+A CORS proxy for Cloudflare Workers with backup-server failover, custom headers and cookies, edge caching, and built-in JSON conversion and CSS extraction.
+
+It forwards HTTP requests to any allowed target and adds the headers browsers need for cross-origin access. It runs on Workers Free and is built to stay within its limits. CORS Ferry started as a fork of [Zibri's cloudflare-cors-anywhere](https://github.com/Zibri/cloudflare-cors-anywhere) and has since diverged substantially; see [Credits and license](#credits-and-license).
+
+## Features
+
+- **Any method:** GET, HEAD, POST, PUT, PATCH and DELETE, with CORS preflights answered by the proxy.
+- **Custom headers and cookies:** send headers a browser cannot set, such as `Cookie` or `User-Agent`, in one `x-cors-headers` JSON header.
+- **Built-in request options:** set the edge cache time, convert CSV, XML, RSS or Atom to JSON, or extract HTML elements with a CSS selector.
+- **Backup servers with safe failover:** when a target blocks the proxy, requests can go through backup proxies you configure. Each backup declares the methods, headers and credentials it may carry, and a write fails over only after a network error or a 403.
+- **Abuse protection:** per-client and shared rate limits, blocked IP-literal and local targets, and limits on upload size, response size and duration.
 
 ## Usage
 
@@ -16,7 +26,19 @@ const text = await response.text();
 
 Use the target API's normal method, headers, and body for POST, PUT, PATCH, or DELETE requests. CORS preflights are handled automatically. The legacy `?{targetUrl}` format is also supported.
 
-The proxy sends a consistent browser identity upstream: the client's own `User-Agent`, `Sec-Ch-*`, `Sec-Fetch-*` and `Upgrade-Insecure-Requests` headers are not forwarded. To use a specific User-Agent, send it in the `x-cors-headers` JSON header (for example `{"User-Agent":"MyApp/1.0"}`); the browser identity headers are then omitted.
+### Custom headers and cookies
+
+Normal request headers are forwarded to the target. Send headers a browser cannot set, such as `Cookie` or `User-Agent`, as a JSON object in the `x-cors-headers` header:
+
+```js
+fetch(`https://your-worker.example/?url=${encodeURIComponent(target)}`, {
+    headers: { "x-cors-headers": JSON.stringify({ Cookie: "session=abc", "User-Agent": "MyApp/1.0" }) }
+});
+```
+
+The browser's own cookies for the proxy are never forwarded, and the target's `Set-Cookie` is not returned.
+
+The proxy sends a consistent browser identity upstream: the client's own `User-Agent`, `Sec-Ch-*`, `Sec-Fetch-*` and `Upgrade-Insecure-Requests` headers are not forwarded. When `x-cors-headers` sets a `User-Agent`, the browser identity headers are omitted.
 
 ### Request options
 
@@ -127,6 +149,6 @@ npm test
 npx wrangler dev
 ```
 
-## Credits
+## Credits and license
 
-Maintained by [rozx](https://github.com/rozx), based on [Zibri's original](https://github.com/Zibri/cloudflare-cors-anywhere). [MIT license](LICENSE_MIT).
+CORS Ferry is maintained by [rozx](https://github.com/rozx). It began as a fork of [cloudflare-cors-anywhere](https://github.com/Zibri/cloudflare-cors-anywhere) by [Zibri](https://github.com/Zibri), and keeps that project's [MIT license](LICENSE_MIT) and copyright notice.

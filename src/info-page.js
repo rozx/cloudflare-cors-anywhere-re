@@ -12,7 +12,7 @@ export function renderInfoPage({ request, env, originUrl }) {
     headers.set("Content-Type", "text/plain; charset=utf-8");
 
     const infoText = [
-        "CLOUDFLARE-CORS-ANYWHERE",
+        "CORS FERRY",
         `Version: ${version}`,
         "",
         "Usage:",
@@ -51,7 +51,7 @@ export function renderInfoPage({ request, env, originUrl }) {
         "If you receive HTTP 429, wait for the time specified in Retry-After before retrying.",
         "",
         "Documentation and source:",
-        "https://github.com/rozx/cloudflare-cors-anywhere-re"
+        "https://github.com/rozx/cors-ferry"
     ].join("\n");
 
     return new Response(infoText, { status: 200, headers });
